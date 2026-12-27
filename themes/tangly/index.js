@@ -99,16 +99,23 @@ const parseRssDate = raw => {
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
 }
 
+const HTML_ENTITY_MAP = {
+  '&nbsp;': ' ',
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'"
+}
+
 const stripHtmlSummary = (raw, maxLen = 120) => {
   if (!raw) return ''
   const plain = String(raw)
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(
+      /&(?:nbsp|amp|lt|gt|quot|#39);/gi,
+      match => HTML_ENTITY_MAP[match.toLowerCase()] ?? match
+    )
     .replace(/\s+/g, ' ')
     .trim()
   if (plain.length <= maxLen) return plain

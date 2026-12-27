@@ -2,14 +2,26 @@
  * @jest-environment node
  */
 
-import { validatePublicAuditUrl, isBlockedIpv4Octets } from '@/lib/seo/ssrf'
+import {
+  validatePublicAuditUrl,
+  isBlockedIpv4Octets,
+  isBlockedIpAddress,
+  safeFetchPublicUrl
+} from '@/lib/seo/ssrf'
+import { ensureNodeStorageBridge } from '@/lib/copilot/node/localBridge'
 import { PRODUCT_SKUS, getSkuConfig } from '@/lib/lemonsqueezy/catalog'
 import { buildCheckoutPayload, handleCreateCheckoutRequest } from '@/lib/lemonsqueezy/client'
 import { computeHmacSha256Hex, timingSafeEqualHex, handleWebhookRequest } from '@/lib/lemonsqueezy/webhook'
 import { handleOrderLookupRequest, handleOrderDownloadRequest } from '@/lib/lemonsqueezy/lookup'
 import { PRESET_IDEAS, handleMvpArchitectRequest } from '@/lib/launchpad/mvpArchitect'
 import { handleAuditFreeRequest } from '@/lib/seo/auditFree'
-import { PRO_AUDIT_ALLOWED_SKUS, handleAuditProRequest } from '@/lib/seo/auditPro'
+import {
+  PRO_AUDIT_ALLOWED_SKUS,
+  handleAuditProRequest,
+  reservePaidAuditCredit,
+  commitPaidAuditReport,
+  rollbackPaidAuditCredit
+} from '@/lib/seo/auditPro'
 
 function createMockKvEnv(extra = {}) {
   const store = new Map()
@@ -322,5 +334,263 @@ describe('Tangly Matrix SSRF, Lemon Squeezy Billing & Launchpad Tests', () => {
       expect(res.status).toBe(403)
       expect((await res.json()).code).toBe('TOKEN_REVOKED')
     }
+  })
+
+  test('7. safeFetchPublicUrl blocks hostnames resolving to loopback/private/IPv6-mapped addresses', async () => {
+    expect(isBlockedIpAddress('127.0.0.1')).toBe(true)
+    expect(isBlockedIpAddress('169.254.169.254')).toBe(true)
+    expect(isBlockedIpAddress('::1')).toBe(true)
+    expect(isBlockedIpAddress('0:0:0:0:0:0:0:1')).toBe(true)
+    expect(isBlockedIpAddress('::ffff:7f00:1')).toBe(true)
+    expect(isBlockedIpAddress('64:ff9b::127.0.0.1')).toBe(true)
+    expect(isBlockedIpAddress('2002:7f00:0001::')).toBe(true)
+    expect(isBlockedIpAddress('1.1.1.1')).toBe(false)
+    expect(isBlockedIpAddress('2606:4700:4700::1111')).toBe(false)
+
+    // Attacker hostname resolving to 127.0.0.1 -> blocked before TCP connect
+    const loopbackRes = await safeFetchPublicUrl('http://rebind.example.com:8080/secret', {
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }]
+    })
+    expect(loopbackRes.ok).toBe(false)
+    expect(loopbackRes.blocked).toBe(true)
+    expect(loopbackRes.status).toBe(403)
+    expect(loopbackRes.code).toBe('SSRF_BLOCKED')
+
+    // Split-horizon DNS returning both a public IP and an internal IP -> blocked
+    const mixedRes = await safeFetchPublicUrl('https://dual.example.com/', {
+      lookup: async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '10.0.0.8', family: 4 }
+      ]
+    })
+    expect(mixedRes.ok).toBe(false)
+    expect(mixedRes.blocked).toBe(true)
+    expect(mixedRes.status).toBe(403)
+    expect(mixedRes.code).toBe('SSRF_BLOCKED')
+  })
+
+  test('8. Billing webhook fails closed (HTTP 503) when serverless has no shared durable storage or KV write fails', async () => {
+    ensureNodeStorageBridge()
+    const secret = 'test_secret_hex_0123456789abcdef0123456789abcdef'
+    const payload = JSON.stringify({
+      meta: { event_name: 'order_created', test_mode: true, custom_data: { product_sku: 'seo-audit-single' } },
+      data: {
+        id: 'ls-ord-no-kv',
+        attributes: { order_number: 77001, user_email: 'buyer@example.com', total: 990, status: 'paid' }
+      }
+    })
+    const sig = await computeHmacSha256Hex(secret, payload)
+
+    // Serverless Vercel env with NO COPILOT_KV / REDIS_URL / KV_REST_API_URL -> 503
+    const vercelEnv = {
+      VERCEL: '1',
+      LEMONSQUEEZY_WEBHOOK_SECRET: secret
+    }
+    const req1 = new Request('https://starter.tangly1024.com/api/billing/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-signature': sig },
+      body: payload
+    })
+    const res1 = await handleWebhookRequest(req1, vercelEnv, payload)
+    expect(res1.status).toBe(503)
+    const json1 = await res1.json()
+    expect(json1.ok).toBe(false)
+    expect(json1.code).toBe('DURABLE_STORAGE_UNAVAILABLE')
+
+    // KV write error -> 503 instead of 200
+    const brokenKvEnv = {
+      LEMONSQUEEZY_WEBHOOK_SECRET: secret,
+      COPILOT_KV: {
+        async get() {
+          return null
+        },
+        async put() {
+          throw new Error('simulated KV outage')
+        }
+      }
+    }
+    const req2 = new Request('https://starter.tangly1024.com/api/billing/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-signature': sig },
+      body: payload
+    })
+    const res2 = await handleWebhookRequest(req2, brokenKvEnv, payload)
+    expect(res2.status).toBe(503)
+    expect((await res2.json()).ok).toBe(false)
+  })
+
+  test('9. Concurrent /api/seo/audit-pro with 1 remaining credit allows only one request and preserves concurrent report commits', async () => {
+    const { env, store } = createMockKvEnv({
+      GEMINI_API_KEY: 'test-gemini-key'
+    })
+    const tok = 'TGLY-CONCURRENT-1'
+    store.set(`billing:token:${tok}`, JSON.stringify({
+      accessToken: tok,
+      sku: 'seo-audit-single',
+      status: 'paid',
+      creditsRemaining: 1,
+      email: 'concurrent@example.com',
+      reports: []
+    }))
+    store.set('seo:snapshot:snap_1', JSON.stringify({
+      auditId: 'snap_1',
+      targetUrl: 'https://example.com',
+      title: 'Example',
+      description: 'Desc',
+      canonicalUrl: 'https://example.com',
+      scores: { overall: 80, technical: 85, geo: 75, conversion: 80 },
+      robotsOk: true,
+      blocksThemeParam: true,
+      sitemapOk: true,
+      sitemapLocCount: 10,
+      llmsOk: true,
+      schemas: ['WebSite'],
+      images: { total: 1, missingAlt: 0, genericAlt: 0 },
+      issues: []
+    }))
+
+    let modelCalls = 0
+    const origFetch = global.fetch
+    global.fetch = jest.fn(async () => {
+      modelCalls += 1
+      const sseBody = `data: ${JSON.stringify({
+        candidates: [{ content: { parts: [{ text: '# Report\nOK' }] } }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 }
+      })}\n\n`
+      return new Response(sseBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' }
+      })
+    })
+
+    try {
+      const makeReq = () =>
+        new Request('https://seo.tangly1024.com/api/seo/audit-pro', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ accessToken: tok, auditId: 'snap_1' })
+        })
+
+      const [r1, r2] = await Promise.all([
+        handleAuditProRequest(makeReq(), env),
+        handleAuditProRequest(makeReq(), env)
+      ])
+      const statuses = [r1.status, r2.status].sort((a, b) => a - b)
+      expect(statuses).toEqual([200, 402])
+
+      const okRes = r1.status === 200 ? r1 : r2
+      const errRes = r1.status === 402 ? r1 : r2
+      expect((await errRes.json()).code).toBe('CREDITS_EXHAUSTED')
+      const sseText = await okRes.text()
+      expect(sseText).toContain('event: done')
+      expect(modelCalls).toBe(1)
+
+      const stored = JSON.parse(store.get(`billing:token:${tok}`))
+      expect(stored.creditsRemaining).toBe(0)
+      expect(stored.reports.length).toBe(1)
+      expect(Object.keys(stored.reservations || {}).length).toBe(0)
+    } finally {
+      global.fetch = origFetch
+    }
+
+    // Concurrent report commits on a 2-credit token merge without clobbering each other
+    const tok2 = 'TGLY-CONCURRENT-2'
+    store.set(`billing:token:${tok2}`, JSON.stringify({
+      accessToken: tok2,
+      sku: 'seo-audit-pass',
+      status: 'paid',
+      creditsRemaining: 2,
+      reports: []
+    }))
+    const [resA, resB] = await Promise.all([
+      reservePaidAuditCredit(env, `billing:token:${tok2}`, { reservationId: 'res_a', targetUrl: 'https://a.example' }),
+      reservePaidAuditCredit(env, `billing:token:${tok2}`, { reservationId: 'res_b', targetUrl: 'https://b.example' })
+    ])
+    expect(resA.ok).toBe(true)
+    expect(resB.ok).toBe(true)
+
+    await Promise.all([
+      commitPaidAuditReport(env, `billing:token:${tok2}`, {
+        reservationId: 'res_a',
+        reportSummary: { reportId: 'rep_a', targetUrl: 'https://a.example', overallScore: 81, createdAt: '2026-12-27T00:00:00Z' }
+      }),
+      commitPaidAuditReport(env, `billing:token:${tok2}`, {
+        reservationId: 'res_b',
+        reportSummary: { reportId: 'rep_b', targetUrl: 'https://b.example', overallScore: 82, createdAt: '2026-12-27T00:00:01Z' }
+      })
+    ])
+    const merged = JSON.parse(store.get(`billing:token:${tok2}`))
+    expect(merged.creditsRemaining).toBe(0)
+    expect(merged.reports.map(r => r.reportId).sort()).toEqual(['rep_a', 'rep_b'])
+  })
+
+  test('10. /api/seo/audit-pro restores reserved credit on generation failure and rollback is idempotent', async () => {
+    const { env, store } = createMockKvEnv({
+      GEMINI_API_KEY: 'test-gemini-key'
+    })
+    const tok = 'TGLY-ROLLBACK-1'
+    store.set(`billing:token:${tok}`, JSON.stringify({
+      accessToken: tok,
+      sku: 'seo-audit-single',
+      status: 'paid',
+      creditsRemaining: 1,
+      email: 'rollback@example.com',
+      reports: []
+    }))
+    store.set('seo:snapshot:snap_fail', JSON.stringify({
+      auditId: 'snap_fail',
+      targetUrl: 'https://example.com',
+      title: 'Example',
+      description: 'Desc',
+      canonicalUrl: 'https://example.com',
+      scores: { overall: 70, technical: 70, geo: 70, conversion: 70 },
+      robotsOk: true,
+      blocksThemeParam: true,
+      sitemapOk: true,
+      sitemapLocCount: 5,
+      llmsOk: false,
+      schemas: [],
+      images: { total: 0, missingAlt: 0, genericAlt: 0 },
+      issues: []
+    }))
+
+    const origFetch = global.fetch
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ error: { message: 'upstream 500' } }), { status: 500 }))
+
+    try {
+      const req = new Request('https://seo.tangly1024.com/api/seo/audit-pro', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accessToken: tok, auditId: 'snap_fail' })
+      })
+      const res = await handleAuditProRequest(req, env)
+      expect(res.status).toBe(200)
+      const sseText = await res.text()
+      expect(sseText).toContain('event: error')
+      expect(sseText).toContain('"creditRestored":true')
+
+      const afterFail = JSON.parse(store.get(`billing:token:${tok}`))
+      expect(afterFail.creditsRemaining).toBe(1)
+      expect(Object.keys(afterFail.reservations || {}).length).toBe(0)
+    } finally {
+      global.fetch = origFetch
+    }
+
+    // Explicit double rollback is strictly idempotent
+    const r = await reservePaidAuditCredit(env, `billing:token:${tok}`, {
+      reservationId: 'res_idem',
+      targetUrl: 'https://example.com'
+    })
+    expect(r.ok).toBe(true)
+    expect(JSON.parse(store.get(`billing:token:${tok}`)).creditsRemaining).toBe(0)
+
+    const rb1 = await rollbackPaidAuditCredit(env, `billing:token:${tok}`, 'res_idem')
+    const rb2 = await rollbackPaidAuditCredit(env, `billing:token:${tok}`, 'res_idem')
+    expect(rb1.restored).toBe(true)
+    expect(rb1.creditsRemaining).toBe(1)
+    expect(rb2.restored).toBe(false)
+    expect(rb2.alreadyResolved).toBe(true)
+    expect(rb2.creditsRemaining).toBe(1)
+    expect(JSON.parse(store.get(`billing:token:${tok}`)).creditsRemaining).toBe(1)
   })
 })
