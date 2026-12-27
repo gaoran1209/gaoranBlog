@@ -1,10 +1,15 @@
+import { getPublicPostBlockMap } from '@/lib/utils/publicPost'
 import BLOG from '@/blog.config'
 import { siteConfig } from '@/lib/config'
-import { fetchGlobalAllData, getPostBlocks } from '@/lib/db/SiteDataApi'
+import {
+  cleanPostSummaries,
+  fetchGlobalAllData,
+  getPostBlocks
+} from '@/lib/db/SiteDataApi'
+import { prunePagePropsForRoute } from '@/lib/db/pagePropsPruner'
 import { formatNotionBlock } from '@/lib/db/notion/getPostBlocks'
 import { adapterNotionBlockMap } from '@/lib/utils/notion.util'
 import { DynamicLayout } from '@/themes/theme'
-import { LayoutPostList as TypographyLayoutPostList } from '@/themes/typography'
 
 /**
  * 文章列表分页
@@ -13,15 +18,14 @@ import { LayoutPostList as TypographyLayoutPostList } from '@/themes/typography'
  */
 const Page = props => {
   const theme = siteConfig('THEME', BLOG.THEME, props.NOTION_CONFIG)
-  // 与首页保持一致：当前生产主题直接服务端渲染，避免分页页在
-  // 动态布局解析后出现水合不一致。
-  if (theme === 'typography') {
-    return <TypographyLayoutPostList {...props} />
-  }
   return <DynamicLayout theme={theme} layoutName='LayoutPostList' {...props} />
 }
 
 export async function getStaticPaths({ locale }) {
+  const siteMode = String(process.env.NEXT_PUBLIC_SITE_MODE || '').toLowerCase()
+  if (siteMode === 'seo' || siteMode === 'starter') {
+    return { paths: [], fallback: false }
+  }
   const from = 'page-paths'
   const { postCount, NOTION_CONFIG } = await fetchGlobalAllData({ from, locale })
   const totalPages = Math.ceil(
@@ -58,21 +62,29 @@ export async function getStaticProps({ params: { page }, locale }) {
   props.page = page
 
   // 处理预览
-  if (siteConfig('POST_LIST_PREVIEW', false, props?.NOTION_CONFIG)) {
+  const postListPreview = siteConfig(
+    'POST_LIST_PREVIEW',
+    false,
+    props?.NOTION_CONFIG
+  )
+  if (postListPreview) {
     for (const i in props.posts) {
       const post = props.posts[i]
       if (post.password && post.password !== '') {
         continue
       }
       const rawBlockMap = await getPostBlocks(post.id, 'slug', POST_PREVIEW_LINES)
-      post.blockMap = adapterNotionBlockMap(rawBlockMap)
+      post.blockMap = getPublicPostBlockMap(post, adapterNotionBlockMap(rawBlockMap), props.allPages)
       if (post.blockMap?.block) {
         post.blockMap.block = formatNotionBlock(post.blockMap.block)
       }
     }
+  } else {
+    props.posts = cleanPostSummaries(props.posts)
   }
 
   delete props.allPages
+  prunePagePropsForRoute(props, { route: 'page' })
   return {
     props,
     revalidate: process.env.EXPORT

@@ -1,3 +1,4 @@
+import { getPublicPostBlockMap } from '@/lib/utils/publicPost'
 import BLOG from '@/blog.config'
 import { siteConfig } from '@/lib/config'
 import {
@@ -5,16 +6,20 @@ import {
   fetchGlobalAllData,
   getPostBlocks
 } from '@/lib/db/SiteDataApi'
+import { prunePagePropsForRoute } from '@/lib/db/pagePropsPruner'
 import { formatNotionBlock } from '@/lib/db/notion/getPostBlocks'
 import { generateRobotsTxt } from '@/lib/utils/robots.txt'
 import { generateRss, shouldGenerateRssForLocale } from '@/lib/utils/rss'
 import { generateSitemapXml } from '@/lib/utils/sitemap.xml'
 import { DynamicLayout } from '@/themes/theme'
-import { LayoutIndex as TypographyLayoutIndex } from '@/themes/typography'
 import { generateRedirectJson } from '@/lib/utils/redirect'
 import { checkDataFromAlgolia } from '@/lib/plugins/algolia'
 import pLimit from 'p-limit'
 import { adapterNotionBlockMap } from '@/lib/utils/notion.util'
+
+import dynamic from 'next/dynamic'
+const SeoGeoLabHome = dynamic(() => import('@/components/SeoGeoLab/SeoGeoLabHome'), { ssr: true })
+const LaunchpadHome = dynamic(() => import('@/components/Launchpad/LaunchpadHome'), { ssr: true })
 
 /**
  * 首页布局
@@ -22,10 +27,14 @@ import { adapterNotionBlockMap } from '@/lib/utils/notion.util'
  * @returns
  */
 const Index = props => {
-  const theme = siteConfig('THEME', BLOG.THEME, props.NOTION_CONFIG)
-  if (theme === 'typography') {
-    return <TypographyLayoutIndex {...props} />
+  const siteMode = String(process.env.NEXT_PUBLIC_SITE_MODE || '').toLowerCase()
+  if (siteMode === 'seo') {
+    return <SeoGeoLabHome {...props} />
   }
+  if (siteMode === 'starter') {
+    return <LaunchpadHome {...props} />
+  }
+  const theme = siteConfig('THEME', BLOG.THEME, props.NOTION_CONFIG)
   return <DynamicLayout theme={theme} layoutName='LayoutIndex' {...props} />
 }
 
@@ -99,7 +108,7 @@ export async function getStaticProps(req) {
       previewTargets.map(post =>
         previewLimit(async () => {
           const rawBlockMap = await getPostBlocks(post.id, 'slug', POST_PREVIEW_LINES)
-          post.blockMap = adapterNotionBlockMap(rawBlockMap)
+          post.blockMap = getPublicPostBlockMap(post, adapterNotionBlockMap(rawBlockMap), props.allPages)
           if (post.blockMap?.block) {
             post.blockMap.block = formatNotionBlock(post.blockMap.block)
           }
@@ -134,6 +143,7 @@ export async function getStaticProps(req) {
   }
   props.latestPosts = cleanPostSummaries(props.latestPosts)
   delete props.allPages
+  prunePagePropsForRoute(props, { route: 'index' })
 
   return {
     props,
