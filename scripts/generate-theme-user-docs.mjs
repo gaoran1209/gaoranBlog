@@ -89,13 +89,17 @@ function extractComments(configPath) {
   return map
 }
 
+function escapeMarkdownCell(str) {
+  return String(str).replace(/\\/g, '\\\\').replace(/\|/g, '\\|')
+}
+
 function buildConfigTableBlock(id, keys, notes) {
   let block = '<!-- theme-config-table -->\n\n'
   block += '### 主要配置项\n\n'
   block += '| 配置键 | 说明 |\n| --- | --- |\n'
   const showKeys = keys.slice(0, 40)
   for (const k of showKeys) {
-    const note = (notes[k] || '见 config.js').replace(/\|/g, '\\|')
+    const note = escapeMarkdownCell(notes[k] || '见 config.js')
     block += `| \`${k}\` | ${note} |\n`
   }
   if (keys.length > 40) {
@@ -181,7 +185,7 @@ function buildThemeIndexTable(ids) {
   for (const id of ids) {
     const meta = manifest[id] || {}
     const title = meta.name || id.charAt(0).toUpperCase() + id.slice(1)
-    const summary = (meta.summary || scenes[id] || '—').replace(/\|/g, '\\|')
+    const summary = escapeMarkdownCell(meta.summary || scenes[id] || '—')
     const dev = DEV_DEEP_DOCS[id]
       ? ` · [开发文档（GitHub）](${DEV_DEEP_DOCS[id]})`
       : ''

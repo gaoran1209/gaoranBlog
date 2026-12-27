@@ -1757,8 +1757,20 @@ async function captureMatrixScreenshots(urls = [], options = {}) {
         pending.set(id, { resolve, reject })
         ws.send(JSON.stringify({ id, method, params }))
       })
-    const evalJs = async expr => {
+    const evalStaticJs = async expr => {
       const r = await send('Runtime.evaluate', { expression: `(async()=>{${expr}})()`, awaitPromise: true, returnByValue: true })
+      return r?.result?.value
+    }
+    const callPageFn = async (functionDeclaration, args = []) => {
+      const ctx = await send('Runtime.evaluate', { expression: 'globalThis', returnByValue: false })
+      const objectId = ctx?.result?.objectId
+      const r = await send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration,
+        arguments: args.map(value => ({ value })),
+        awaitPromise: true,
+        returnByValue: true
+      })
       return r?.result?.value
     }
     await send('Page.enable')
@@ -1768,57 +1780,66 @@ async function captureMatrixScreenshots(urls = [], options = {}) {
       await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 820, deviceScaleFactor: 1, mobile: false })
       await send('Page.navigate', { url: target.url })
       await new Promise(r => setTimeout(r, 1800))
-      const desktopInspect = await evalJs(`
-        ${DENSITY_HELPER_JS}
-        const bar = document.querySelector('[data-testid="tangly-matrix-bar"]');
-        return {
-          title: document.title,
-          hasMatrixBar: Boolean(bar),
-          barHeight: bar ? Math.round(bar.getBoundingClientRect().height) : 0,
-          overflowDesktop: document.documentElement.scrollWidth > window.innerWidth + 2,
-          density: measureDensity(${JSON.stringify(target.key)}, false)
-        };
-      `)
+      const desktopInspect = await callPageFn(
+        `async function(targetKey) {
+          ${DENSITY_HELPER_JS}
+          const bar = document.querySelector('[data-testid="tangly-matrix-bar"]');
+          return {
+            title: document.title,
+            hasMatrixBar: Boolean(bar),
+            barHeight: bar ? Math.round(bar.getBoundingClientRect().height) : 0,
+            overflowDesktop: document.documentElement.scrollWidth > window.innerWidth + 2,
+            density: measureDensity(targetKey, false)
+          };
+        }`,
+        [target.key]
+      )
       const desktopShot = await send('Page.captureScreenshot', { format: 'png' })
       const dPath = path.join(shotDir, `${target.key}-desktop.png`)
       fs.writeFileSync(dPath, Buffer.from(desktopShot.data, 'base64'))
 
       let lowerDesktopScreenshot = ''
       if (target.lowerSelector) {
-        await evalJs(`
-          const el = document.querySelector(${JSON.stringify(target.lowerSelector)});
-          if (el) el.scrollIntoView({ behavior: 'instant', block: 'start' });
-        `)
+        await callPageFn(
+          `async function(selector) {
+            const el = document.querySelector(selector);
+            if (el) el.scrollIntoView({ behavior: 'instant', block: 'start' });
+          }`,
+          [target.lowerSelector]
+        )
         await new Promise(r => setTimeout(r, 350))
         const lowerShot = await send('Page.captureScreenshot', { format: 'png' })
         const lPath = path.join(shotDir, `${target.key}-lower-desktop.png`)
         fs.writeFileSync(lPath, Buffer.from(lowerShot.data, 'base64'))
         lowerDesktopScreenshot = `${shotRelDir}/${target.key}-lower-desktop.png`
-        await evalJs(`window.scrollTo(0, 0);`)
+        await evalStaticJs(`window.scrollTo(0, 0);`)
       }
 
       await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
       await new Promise(r => setTimeout(r, 700))
-      const mobileInspect = await evalJs(`
-        ${DENSITY_HELPER_JS}
-        const bar = document.querySelector('[data-testid="tangly-matrix-bar"]');
-        const barRect = bar ? bar.getBoundingClientRect() : null;
-        const links = bar ? Array.from(bar.querySelectorAll('nav a')) : [];
-        const firstTop = links[0] ? links[0].getBoundingClientRect().top : 0;
-        const mobileNavSingleLine =
-          Boolean(barRect) &&
-          links.length >= 3 &&
-          links.every(el => {
-            const r = el.getBoundingClientRect();
-            return Math.abs(r.top - firstTop) <= 2 && r.bottom <= barRect.bottom + 1;
-          });
-        return {
-          overflowMobile: document.documentElement.scrollWidth > window.innerWidth + 2,
-          mobileBarHeight: barRect ? Math.round(barRect.height) : 0,
-          mobileNavSingleLine,
-          density: measureDensity(${JSON.stringify(target.key)}, true)
-        };
-      `)
+      const mobileInspect = await callPageFn(
+        `async function(targetKey) {
+          ${DENSITY_HELPER_JS}
+          const bar = document.querySelector('[data-testid="tangly-matrix-bar"]');
+          const barRect = bar ? bar.getBoundingClientRect() : null;
+          const links = bar ? Array.from(bar.querySelectorAll('nav a')) : [];
+          const firstTop = links[0] ? links[0].getBoundingClientRect().top : 0;
+          const mobileNavSingleLine =
+            Boolean(barRect) &&
+            links.length >= 3 &&
+            links.every(el => {
+              const r = el.getBoundingClientRect();
+              return Math.abs(r.top - firstTop) <= 2 && r.bottom <= barRect.bottom + 1;
+            });
+          return {
+            overflowMobile: document.documentElement.scrollWidth > window.innerWidth + 2,
+            mobileBarHeight: barRect ? Math.round(barRect.height) : 0,
+            mobileNavSingleLine,
+            density: measureDensity(targetKey, true)
+          };
+        }`,
+        [target.key]
+      )
       const mobileShot = await send('Page.captureScreenshot', { format: 'png' })
       const mPath = path.join(shotDir, `${target.key}-mobile.png`)
       fs.writeFileSync(mPath, Buffer.from(mobileShot.data, 'base64'))
